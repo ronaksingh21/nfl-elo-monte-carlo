@@ -1,5 +1,5 @@
 # NFL Elo Ratings + Monte Carlo Outcome Prediction
-
+The code, after removing all non public files and data, was taken from my school github profile to display my work, which is why there are limited commits.
 Predicting NFL game outcomes from 25 seasons of play-by-play data using an Elo
 rating system and Monte Carlo simulation, plus an exploratory analysis of
 play-calling tendencies.
