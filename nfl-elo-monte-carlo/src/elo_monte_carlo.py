@@ -107,13 +107,18 @@ USAGE
 """
 
 import glob
+import os
 import re
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import psycopg2
+from dotenv import load_dotenv
 
-DATA_FOLDER = Path(__file__).resolve().parents[1] / "data_organized" / "reduced_data"
+load_dotenv()
+
+DATA_FOLDER = Path(__file__).resolve().parents[1] / "processed_data"
 BASE_ELO = 1500
 HOME_FIELD_ADVANTAGE = 65
 K_FACTOR = 24
@@ -148,7 +153,30 @@ def load_play_data(exclude_years=None, only_years=None):
     return df
 
 
-def summarize_games(df):
+def load_true_results():
+    """Final scores from the `games` table, built by build_games.py from the raw files.
+
+    The old approach read the last retained play's `score_differential`. That value is
+    measured pre-snap, so it misses any points scored on the final play, and the true
+    last play is usually filtered out during preprocessing. It got the winner wrong in
+    7% of games. These are the actual scores instead.
+    """
+    conn = psycopg2.connect(
+        host=os.getenv("DB_HOST"),
+        database=os.getenv("DB_NAME"),
+        user=os.getenv("DB_USER"),
+        password=os.getenv("DB_PASSWORD"),
+    )
+    try:
+        truth = pd.read_sql(
+            "SELECT game_id, result AS home_margin, home_win FROM games", conn
+        )
+    finally:
+        conn.close()
+    return truth.set_index("game_id")
+
+
+def summarize_games(df, truth):
     games = []
 
     grouped = df.groupby("game_id", sort=False)
@@ -158,10 +186,10 @@ def summarize_games(df):
         season = int(group["season"].iloc[0]) if "season" in group.columns else extract_year(game_id)
         week = int(group["week"].iloc[0]) if "week" in group.columns else None
 
-        last = group.iloc[-1]
-        score_diff = float(last["score_differential"])
-        home_margin = score_diff if last["posteam"] == home_team else -score_diff
-        home_won = home_margin > 0
+        if game_id not in truth.index:
+            continue
+        home_margin = float(truth.at[game_id, "home_margin"])
+        home_win = truth.at[game_id, "home_win"]
 
         home_plays = group[group["posteam"] == home_team]
         away_plays = group[group["posteam"] == away_team]
@@ -195,7 +223,8 @@ def summarize_games(df):
                 "home_team": home_team,
                 "away_team": away_team,
                 "home_margin": home_margin,
-                "home_win": int(home_won),
+                # NULL on a genuine tie; Elo scores those as a half-win.
+                "home_win": float(home_win) if pd.notna(home_win) else 0.5,
                 **{f"home_{k}": v for k, v in home_stats.items()},
                 **{f"away_{k}": v for k, v in away_stats.items()},
             }
@@ -261,13 +290,16 @@ def simulate_outcomes(test_games, ratings, simulations=SIMULATIONS):
 
 
 def print_summary(results):
-    total = len(results)
-    correct = int((results["actual_home_win"] == results["predicted_home_win"]).sum())
+    # A tie has no winner to predict, so it is excluded from the accuracy denominator.
+    decided = results[results["actual_home_win"] != 0.5]
+    ties = len(results) - len(decided)
+    total = len(decided)
+    correct = int((decided["actual_home_win"] == decided["predicted_home_win"]).sum())
     accuracy = correct / total if total else 0.0
 
     print("\n2024 Monte Carlo simulation results")
-    print(f"Training years: all reduced_data CSVs except 2024")
-    print(f"Test games: {total}")
+    print(f"Training years: all processed_data CSVs except 2024")
+    print(f"Test games: {total} (excluding {ties} tie(s))")
     print(f"Correct predictions: {correct}")
     print(f"Accuracy: {accuracy:.3%}\n")
 
@@ -284,12 +316,16 @@ def main():
     test_df = load_play_data(only_years={2024})
     print(f"  Test plays: {len(test_df)}")
 
+    print("Loading true final scores from the games table...")
+    truth = load_true_results()
+    print(f"  Ground-truth games: {len(truth)}")
+
     print("Summarizing training games...")
-    train_games = summarize_games(train_df)
+    train_games = summarize_games(train_df, truth)
     print(f"  Training games: {len(train_games)}")
 
     print("Summarizing 2024 games...")
-    test_games = summarize_games(test_df)
+    test_games = summarize_games(test_df, truth)
     print(f"  Test games: {len(test_games)}")
 
     print("Training Elo ratings...")
@@ -301,6 +337,7 @@ def main():
     print_summary(results)
 
     output_path = Path.cwd() / "final_report" / "2024_monte_carlo_results.csv"
+    output_path.parent.mkdir(parents=True, exist_ok=True)
     results.to_csv(output_path, index=False)
     print(f"Saved detailed results to {output_path}")
 
